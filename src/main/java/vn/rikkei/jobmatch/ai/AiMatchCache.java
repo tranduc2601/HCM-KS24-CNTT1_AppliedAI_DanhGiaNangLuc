@@ -18,6 +18,7 @@ public class AiMatchCache {
     }
 
     private final ConcurrentHashMap<String, Entry> store = new ConcurrentHashMap<>();
+    private final Object writeLock = new Object();
     private volatile Clock clock = Clock.systemUTC();
 
     public AiMatchResponse get(String key) {
@@ -34,21 +35,25 @@ public class AiMatchCache {
 
     public void put(String key, AiMatchResponse value) {
         Instant now = clock.instant();
-        if (store.size() >= MAX_ENTRIES) {
-            evictExpired(now);
-            if (store.size() >= MAX_ENTRIES) {
-                // ponytail: simple first-entry eviction when bounded map fills; replace with Caffeine if high churn matters
-                Iterator<String> it = store.keySet().iterator();
-                if (it.hasNext()) {
-                    store.remove(it.next());
+        synchronized (writeLock) {
+            if (!store.containsKey(key) && store.size() >= MAX_ENTRIES) {
+                evictExpired(now);
+                if (store.size() >= MAX_ENTRIES) {
+                    // ponytail: bounded map first-key eviction under lock; replace with Caffeine/Redis if scale demands LRU
+                    Iterator<String> it = store.keySet().iterator();
+                    if (it.hasNext()) {
+                        store.remove(it.next());
+                    }
                 }
             }
+            store.put(key, new Entry(value, now.plus(TTL)));
         }
-        store.put(key, new Entry(value, now.plus(TTL)));
     }
 
     public void clear() {
-        store.clear();
+        synchronized (writeLock) {
+            store.clear();
+        }
     }
 
     public void setClock(Clock clock) {

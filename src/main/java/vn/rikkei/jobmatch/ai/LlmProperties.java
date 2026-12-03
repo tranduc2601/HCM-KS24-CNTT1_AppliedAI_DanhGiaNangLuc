@@ -16,4 +16,13 @@ public record LlmProperties(String baseUrl, String apiKey, String model, int tim
     public int resolvedTimeoutSeconds() {
         return timeoutSeconds > 0 ? timeoutSeconds : 20;
     }
+
+    @Override
+    public String toString() {
+        String maskedKey = (apiKey == null || apiKey.isBlank()) ? "<empty>" : "***";
+        return "LlmProperties[baseUrl=" + baseUrl
+                + ", apiKey=" + maskedKey
+                + ", model=" + model
+                + ", timeoutSeconds=" + timeoutSeconds + "]";
+    }
 }

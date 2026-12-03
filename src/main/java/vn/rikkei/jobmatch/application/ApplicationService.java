@@ -2,6 +2,7 @@ package vn.rikkei.jobmatch.application;
 
 import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import org.springframework.http.HttpStatus;
@@ -37,7 +38,7 @@ public class ApplicationService {
         if (!"OPEN".equalsIgnoreCase(job.getStatus())) {
             throw new BusinessException(HttpStatus.CONFLICT, "JOB_CLOSED", "Tin tuyển dụng đã đóng");
         }
-        String email = req.candidateEmail().trim().toLowerCase();
+        String email = req.candidateEmail().trim().toLowerCase(Locale.ROOT);
         if (applicationRepository.existsByJobIdAndCandidateEmailIgnoreCase(jobId, email)) {
             throw new BusinessException(HttpStatus.CONFLICT, "ALREADY_APPLIED", "Ứng viên đã nộp hồ sơ cho tin này");
         }

@@ -15,6 +15,7 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -26,7 +27,8 @@ import vn.rikkei.jobmatch.common.BusinessException;
 public class LlmClient {
 
     private static final Logger log = LoggerFactory.getLogger(LlmClient.class);
-    private static final long MAX_RETRY_AFTER_MILLIS = 3000L;
+    private static final long MAX_RETRY_AFTER_SECONDS = 3L;
+    private static final long MAX_RETRY_AFTER_MILLIS = MAX_RETRY_AFTER_SECONDS * 1000L;
     private static final long DEFAULT_RETRY_AFTER_MILLIS = 1000L;
 
     private final LlmProperties properties;
@@ -44,13 +46,10 @@ public class LlmClient {
     }
 
     public String chatCompletion(String systemPrompt, String userPrompt) {
-        String endpoint = properties.normalizedBaseUrl() + "/chat/completions";
-        if (endpoint.startsWith("/")) {
-            throw unavailable("Cấu hình llm.base-url không hợp lệ");
-        }
+        URI endpointUri = resolveValidatedEndpoint();
         String payload = buildRequestBody(systemPrompt, userPrompt);
         HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(endpoint))
+                .uri(endpointUri)
                 .timeout(Duration.ofSeconds(properties.resolvedTimeoutSeconds()))
                 .header("Authorization", "Bearer " + (properties.apiKey() == null ? "" : properties.apiKey()))
                 .header("Content-Type", "application/json")
@@ -63,6 +62,25 @@ public class LlmClient {
             throw unavailable("Dịch vụ AI tạm thời không khả dụng");
         }
         return extractContent(response.body());
+    }
+
+    private URI resolveValidatedEndpoint() {
+        String base = properties.normalizedBaseUrl();
+        if (base.isEmpty()) {
+            throw unavailable("Cấu hình llm.base-url không hợp lệ");
+        }
+        try {
+            URI uri = URI.create(base + "/chat/completions");
+            String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
+            if ((!"http".equals(scheme) && !"https".equals(scheme))
+                    || uri.getHost() == null || uri.getHost().isBlank()
+                    || uri.getPort() > 65535) {
+                throw unavailable("Cấu hình llm.base-url không hợp lệ");
+            }
+            return uri;
+        } catch (IllegalArgumentException ex) {
+            throw unavailable("Cấu hình llm.base-url không hợp lệ");
+        }
     }
 
     private HttpResponse<String> sendWithRateLimitRetry(HttpRequest request) {
@@ -105,27 +123,41 @@ public class LlmClient {
 
     private String extractContent(String body) {
         if (body == null || body.isBlank()) {
-            return null;
+            throw unavailable("Phản hồi từ dịch vụ AI rỗng");
         }
         try {
             JsonNode root = objectMapper.readTree(body);
-            JsonNode content = root.path("choices").path(0).path("message").path("content");
-            return content.isTextual() ? content.asText() : null;
+            JsonNode choices = root.get("choices");
+            if (choices == null || !choices.isArray() || choices.isEmpty()) {
+                throw unavailable("Phản hồi từ dịch vụ AI thiếu choices");
+            }
+            JsonNode message = choices.get(0).get("message");
+            if (message == null || !message.isObject()) {
+                throw unavailable("Phản hồi từ dịch vụ AI thiếu message");
+            }
+            JsonNode content = message.get("content");
+            return content != null && content.isTextual() ? content.asText() : null;
         } catch (IOException ex) {
-            return null;
+            throw unavailable("Phản hồi từ dịch vụ AI không đúng định dạng JSON OpenAI");
         }
     }
 
-    static long parseRetryAfterMillis(HttpHeaders headers) {
+    public static long parseRetryAfterMillis(HttpHeaders headers) {
         String raw = headers.firstValue("Retry-After").orElse("").trim();
         if (raw.isEmpty()) {
             return DEFAULT_RETRY_AFTER_MILLIS;
         }
         try {
             long seconds = Long.parseLong(raw);
-            return Math.max(0L, Math.min(seconds * 1000L, MAX_RETRY_AFTER_MILLIS));
+            if (seconds <= 0L) {
+                return 0L;
+            }
+            if (seconds >= MAX_RETRY_AFTER_SECONDS) {
+                return MAX_RETRY_AFTER_MILLIS;
+            }
+            return seconds * 1000L;
         } catch (NumberFormatException ignored) {
-            // Try HTTP-date fallback
+            // Fall back to RFC 1123 HTTP-date
         }
         try {
             Instant retryAt = ZonedDateTime.parse(raw, DateTimeFormatter.RFC_1123_DATE_TIME).toInstant();

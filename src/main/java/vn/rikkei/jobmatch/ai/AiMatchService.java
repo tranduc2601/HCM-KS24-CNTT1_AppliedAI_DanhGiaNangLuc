@@ -1,11 +1,13 @@
 package vn.rikkei.jobmatch.ai;
 
+import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.text.Normalizer;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -15,10 +17,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 import vn.rikkei.jobmatch.common.BusinessException;
 import vn.rikkei.jobmatch.job.Job;
 import vn.rikkei.jobmatch.job.JobRepository;
@@ -41,28 +46,33 @@ public class AiMatchService {
             "\n\nLƯU Ý: Phản hồi trước không đúng JSON hợp lệ. Chỉ trả về đúng 1 JSON object theo schema.";
     private static final Set<String> VALID_LEVELS = Set.of("INTERN", "FRESHER", "JUNIOR", "MIDDLE");
     private static final int MAX_SKILLS = 20;
+    private static final int MAX_SKILL_LENGTH = 100;
     private static final int MAX_REASON_LENGTH = 500;
+    private static final Pattern FENCED_BLOCK_PATTERN =
+            Pattern.compile("```(?:json)?\\s*([\\s\\S]*?)```", Pattern.CASE_INSENSITIVE);
     private static final Pattern DELIMITER_TAG_PATTERN =
-            Pattern.compile("(?i)</?\\s*(candidate_cv|open_jobs)\\s*>");
-    private static final Pattern CONTROL_CHARS_PATTERN =
-            Pattern.compile("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F\\u200B-\\u200D\\uFEFF]");
+            Pattern.compile("(?iu)<\\s*/?\\s*(candidate_cv|open_jobs)(?:[\\s/][^>]*)?>");
+    private static final Pattern CONTROL_AND_FORMAT_CHARS_PATTERN = Pattern.compile(
+            "[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F-\\u009F"
+                    + "\\u00AD\\u200B-\\u200F\\u202A-\\u202E\\u2060-\\u2069\\uFEFF]|\\uDB40[\\uDC00-\\uDC7F]");
 
     private final JobRepository jobRepository;
     private final LlmClient llmClient;
     private final LlmProperties properties;
-    private final ObjectMapper objectMapper;
+    private final ObjectMapper strictObjectMapper;
     private final AiMatchCache cache;
+    private final ConcurrentHashMap<String, CompletableFuture<AiMatchResponse>> inFlight = new ConcurrentHashMap<>();
 
     public AiMatchService(JobRepository jobRepository, LlmClient llmClient,
                           LlmProperties properties, ObjectMapper objectMapper, AiMatchCache cache) {
         this.jobRepository = jobRepository;
         this.llmClient = llmClient;
         this.properties = properties;
-        this.objectMapper = objectMapper;
+        this.strictObjectMapper = objectMapper.copy()
+                .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
         this.cache = cache;
     }
 
-    @Transactional(readOnly = true)
     public AiMatchResponse match(AiMatchRequest request) {
         String normalizedCv = request.cv().trim();
         int limit = request.resolvedLimit();
@@ -74,11 +84,44 @@ public class AiMatchService {
             return cached;
         }
 
-        String userPrompt = buildUserPrompt(normalizedCv, limit, openJobs);
-        JsonNode parsed = callAndParseWithSingleRetry(userPrompt);
-        AiMatchResponse response = sanitizeAndBuildResponse(parsed, openJobs, limit);
-        cache.put(cacheKey, response);
-        return response;
+        CompletableFuture<AiMatchResponse> created = new CompletableFuture<>();
+        CompletableFuture<AiMatchResponse> existing = inFlight.putIfAbsent(cacheKey, created);
+        if (existing != null) {
+            return joinInFlight(existing);
+        }
+
+        try {
+            AiMatchResponse freshCached = cache.get(cacheKey);
+            if (freshCached != null) {
+                created.complete(freshCached);
+                return freshCached;
+            }
+            String userPrompt = buildUserPrompt(normalizedCv, limit, openJobs);
+            JsonNode parsed = callAndParseWithSingleRetry(userPrompt);
+            AiMatchResponse response = sanitizeAndBuildResponse(parsed, openJobs, limit);
+            cache.put(cacheKey, response);
+            created.complete(response);
+            return response;
+        } catch (Throwable t) {
+            created.completeExceptionally(t);
+            if (t instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE", "Dịch vụ AI tạm thời không khả dụng");
+        } finally {
+            inFlight.remove(cacheKey, created);
+        }
+    }
+
+    private static AiMatchResponse joinInFlight(CompletableFuture<AiMatchResponse> future) {
+        try {
+            return future.join();
+        } catch (CompletionException ex) {
+            if (ex.getCause() instanceof RuntimeException re) {
+                throw re;
+            }
+            throw new BusinessException(HttpStatus.SERVICE_UNAVAILABLE, "AI_UNAVAILABLE", "Dịch vụ AI tạm thời không khả dụng");
+        }
     }
 
     private JsonNode callAndParseWithSingleRetry(String userPrompt) {
@@ -104,10 +147,10 @@ public class AiMatchService {
         } else {
             for (Job job : openJobs) {
                 sb.append("- id=").append(job.getId())
-                        .append(" | title=").append(sanitizeUntrustedText(job.getTitle()))
-                        .append(" | company=").append(sanitizeUntrustedText(job.getCompany()))
-                        .append(" | level=").append(sanitizeUntrustedText(job.getLevel()))
-                        .append(" | skills=").append(sanitizeUntrustedText(job.getSkills()))
+                        .append(" | title=").append(sanitizeJobField(job.getTitle()))
+                        .append(" | company=").append(sanitizeJobField(job.getCompany()))
+                        .append(" | level=").append(sanitizeJobField(job.getLevel()))
+                        .append(" | skills=").append(sanitizeJobField(job.getSkills()))
                         .append('\n');
             }
         }
@@ -122,36 +165,105 @@ public class AiMatchService {
         if (input == null) {
             return "";
         }
-        String cleaned = CONTROL_CHARS_PATTERN.matcher(input).replaceAll("");
+        String normalized = Normalizer.normalize(input, Normalizer.Form.NFKC);
+        String cleaned = CONTROL_AND_FORMAT_CHARS_PATTERN.matcher(normalized).replaceAll("");
         return DELIMITER_TAG_PATTERN.matcher(cleaned).replaceAll("[tag-removed]");
+    }
+
+    private static String sanitizeJobField(String input) {
+        return sanitizeUntrustedText(input).replace('\r', ' ').replace('\n', ' ').trim();
     }
 
     JsonNode tryParseStructuredOutput(String raw) {
         if (raw == null || raw.isBlank()) {
             return null;
         }
-        String trimmed = raw.trim();
-        int start = trimmed.indexOf('{');
-        int end = trimmed.lastIndexOf('}');
-        if (start < 0 || end <= start) {
+        Matcher fenced = FENCED_BLOCK_PATTERN.matcher(raw);
+        while (fenced.find()) {
+            JsonNode fromFence = parseFirstBalancedObject(fenced.group(1));
+            if (fromFence != null) {
+                return fromFence;
+            }
+        }
+        return parseFirstBalancedObject(raw);
+    }
+
+    private JsonNode parseFirstBalancedObject(String text) {
+        if (text == null || text.isBlank()) {
             return null;
         }
-        String jsonSlice = trimmed.substring(start, end + 1);
+        int len = text.length();
+        for (int i = 0; i < len; i++) {
+            if (text.charAt(i) != '{') {
+                continue;
+            }
+            int end = findBalancedObjectEnd(text, i);
+            if (end < 0) {
+                continue;
+            }
+            String candidate = text.substring(i, end + 1);
+            JsonNode valid = parseAndValidateSchema(candidate);
+            if (valid != null) {
+                return valid;
+            }
+        }
+        return null;
+    }
+
+    private static int findBalancedObjectEnd(String text, int start) {
+        int depth = 0;
+        boolean inString = false;
+        boolean escaped = false;
+        for (int i = start; i < text.length(); i++) {
+            char c = text.charAt(i);
+            if (inString) {
+                if (escaped) {
+                    escaped = false;
+                } else if (c == '\\') {
+                    escaped = true;
+                } else if (c == '"') {
+                    inString = false;
+                }
+                continue;
+            }
+            if (c == '"') {
+                inString = true;
+            } else if (c == '{') {
+                depth++;
+            } else if (c == '}') {
+                depth--;
+                if (depth == 0) {
+                    return i;
+                }
+            }
+        }
+        return -1;
+    }
+
+    private JsonNode parseAndValidateSchema(String jsonSlice) {
         try {
-            JsonNode node = objectMapper.readTree(jsonSlice);
+            JsonNode node = strictObjectMapper.readTree(jsonSlice);
             if (!node.isObject()) {
                 return null;
             }
-            if (!node.has("skills") && !node.has("level") && !node.has("matches")) {
+            JsonNode skills = node.get("skills");
+            JsonNode level = node.get("level");
+            JsonNode matches = node.get("matches");
+
+            if (skills != null && !skills.isNull() && !skills.isArray()) {
                 return null;
             }
-            if (node.has("skills") && !node.get("skills").isNull() && !node.get("skills").isArray()) {
+            if (matches != null && !matches.isNull() && !matches.isArray()) {
                 return null;
             }
-            if (node.has("matches") && !node.get("matches").isNull() && !node.get("matches").isArray()) {
+            if (level != null && !level.isNull() && !level.isTextual()) {
                 return null;
             }
-            return node;
+
+            boolean hasRecognizableData = (skills != null && skills.isArray())
+                    || (matches != null && matches.isArray())
+                    || (level != null && level.isTextual());
+            return hasRecognizableData ? node : null;
         } catch (IOException ex) {
             return null;
         }
@@ -174,9 +286,12 @@ public class AiMatchService {
             if (!item.isTextual()) {
                 continue;
             }
-            String trimmed = item.asText().trim();
+            String trimmed = sanitizeOutputText(item.asText());
             if (trimmed.isEmpty()) {
                 continue;
+            }
+            if (trimmed.length() > MAX_SKILL_LENGTH) {
+                trimmed = trimmed.substring(0, MAX_SKILL_LENGTH);
             }
             String lower = trimmed.toLowerCase(Locale.ROOT);
             if (seen.add(lower)) {
@@ -193,7 +308,7 @@ public class AiMatchService {
         if (levelNode == null || !levelNode.isTextual()) {
             return null;
         }
-        String normalized = levelNode.asText().trim().toUpperCase(Locale.ROOT);
+        String normalized = sanitizeOutputText(levelNode.asText()).toUpperCase(Locale.ROOT);
         return VALID_LEVELS.contains(normalized) ? normalized : null;
     }
 
@@ -233,7 +348,7 @@ public class AiMatchService {
         if (idNode == null || idNode.isNull()) {
             return null;
         }
-        if (idNode.isIntegralNumber()) {
+        if (idNode.isIntegralNumber() && idNode.canConvertToLong()) {
             return idNode.longValue();
         }
         if (idNode.isTextual()) {
@@ -262,6 +377,9 @@ public class AiMatchService {
         } else {
             return 0;
         }
+        if (!Double.isFinite(raw)) {
+            return 0;
+        }
         long rounded = Math.round(raw);
         if (rounded < 0L) {
             return 0;
@@ -276,17 +394,31 @@ public class AiMatchService {
         if (reasonNode == null || !reasonNode.isTextual()) {
             return "";
         }
-        String trimmed = reasonNode.asText().trim();
+        String trimmed = sanitizeOutputText(reasonNode.asText());
         return trimmed.length() > MAX_REASON_LENGTH ? trimmed.substring(0, MAX_REASON_LENGTH) : trimmed;
+    }
+
+    private static String sanitizeOutputText(String input) {
+        if (input == null) {
+            return "";
+        }
+        String normalized = Normalizer.normalize(input, Normalizer.Form.NFKC);
+        return CONTROL_AND_FORMAT_CHARS_PATTERN.matcher(normalized).replaceAll("").trim();
     }
 
     private static String buildCacheKey(String normalizedCv, int limit, String model, List<Job> openJobs) {
         StringBuilder raw = new StringBuilder();
-        raw.append(model == null ? "" : model).append('|').append(limit).append('|');
+        appendLengthPrefixed(raw, model == null ? "" : model);
+        appendLengthPrefixed(raw, Integer.toString(limit));
+        appendLengthPrefixed(raw, Integer.toString(openJobs.size()));
         for (Job job : openJobs) {
-            raw.append(job.getId()).append(':').append(job.getSkills()).append(';');
+            appendLengthPrefixed(raw, String.valueOf(job.getId()));
+            appendLengthPrefixed(raw, job.getTitle());
+            appendLengthPrefixed(raw, job.getCompany());
+            appendLengthPrefixed(raw, job.getLevel());
+            appendLengthPrefixed(raw, job.getSkills());
         }
-        raw.append('|').append(normalizedCv);
+        appendLengthPrefixed(raw, normalizedCv);
         try {
             byte[] digest = MessageDigest.getInstance("SHA-256")
                     .digest(raw.toString().getBytes(StandardCharsets.UTF_8));
@@ -294,5 +426,10 @@ public class AiMatchService {
         } catch (NoSuchAlgorithmException ex) {
             return Integer.toHexString(raw.toString().hashCode());
         }
+    }
+
+    private static void appendLengthPrefixed(StringBuilder sb, String value) {
+        String safe = value == null ? "" : value;
+        sb.append(safe.length()).append(':').append(safe).append('|');
     }
 }
