@@ -24,6 +24,9 @@ public class ApplicationService {
     public ApplicationResponse apply(Long jobId, ApplyRequest req) {
         Job job = jobRepository.findById(jobId)
                 .orElseThrow(() -> new ResourceNotFoundException("Không tìm thấy tin tuyển dụng id=" + jobId));
+        if (!"OPEN".equalsIgnoreCase(job.getStatus())) {
+            throw new BusinessException(HttpStatus.CONFLICT, "JOB_CLOSED", "Tin tuyển dụng đã đóng");
+        }
         String email = req.candidateEmail().trim().toLowerCase();
         if (applicationRepository.existsByJobIdAndCandidateEmailIgnoreCase(jobId, email)) {
             throw new BusinessException(HttpStatus.CONFLICT, "ALREADY_APPLIED", "Ứng viên đã nộp hồ sơ cho tin này");
